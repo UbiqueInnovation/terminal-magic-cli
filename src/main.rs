@@ -11,6 +11,10 @@ use terminal_magic::{
     git::{check_out_modules_with_key, check_out_modules_with_pw, update_modules},
     models::{GlobalConfig, PluginInfo, CONFIG_DIR},
     modules::{
+        dependencies::{
+            check_min_cli_version, is_command_available, is_internal_module_installed,
+            CliVersionCheck, CLI_VERSION,
+        },
         get_list_of_installed_modules, install::install, read_config, read_dir, remove,
         update::update, update_source_file,
     },
@@ -160,12 +164,35 @@ fn main() {
                     println!("Module {}", module.green());
                     println!("Author: {}", config.plugin_info.author.green());
                     if installed {
-                        let new_version = updated_config.unwrap().plugin_info.version;
+                        let repo_info = &updated_config.as_ref().unwrap().plugin_info;
                         println!(
                             "Installed Version (Repo Version): {} ({}) ",
                             config.plugin_info.version.green(),
-                            new_version.green()
+                            repo_info.version.green()
                         );
+                    }
+                    let effective_min_cli = updated_config
+                        .as_ref()
+                        .unwrap_or(&config)
+                        .plugin_info
+                        .min_cli_version
+                        .as_deref();
+                    if let Some(min_ver) = effective_min_cli {
+                        match check_min_cli_version(Some(min_ver), CLI_VERSION) {
+                            CliVersionCheck::Satisfied => {
+                                println!("Min CLI Version: {}", min_ver.green());
+                            }
+                            CliVersionCheck::TooOld { current, required } => {
+                                println!(
+                                    "Min CLI Version: {} ({})",
+                                    required.to_string().red(),
+                                    format!("current: {} - upgrade required", current).yellow()
+                                );
+                            }
+                            CliVersionCheck::InvalidRequirement(raw) => {
+                                println!("Min CLI Version: {} (invalid)", raw.yellow());
+                            }
+                        }
                     }
 
                     println!();
@@ -186,25 +213,128 @@ fn main() {
 
                     if let Some(internal_dependencies) = &config.plugin_info.internal_dependencies {
                         for dep in internal_dependencies {
-                            let dep_path = Path::new(dep).join("script.sh");
+                            let dep_path = Path::new(dep.name()).join("script.sh");
                             if installed_modules.contains(&dep_path.to_string_lossy().to_string()) {
                                 continue;
                             }
+                            let desc_suffix = if dep.description().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ({})", dep.description())
+                            };
                             println!(
-                                "{} {} {} {} {}",
+                                "{} {}{} {} {} {}",
                                 "Module".yellow(),
-                                dep.green(),
+                                dep.name().green(),
+                                desc_suffix,
                                 "not installed, but is listed as a dependency. Consider using"
                                     .yellow(),
                                 "terminal-magic install".green().bold(),
-                                dep.green()
+                                dep.name().green()
                             );
+                        }
+                    }
+                    if let Some(optional_internal_deps) =
+                        &config.plugin_info.optional_internal_dependencies
+                    {
+                        for dep in optional_internal_deps {
+                            let dep_installed =
+                                is_internal_module_installed(&global_config.home, dep.name());
+                            let desc_suffix = if dep.description().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" - {}", dep.description())
+                            };
+                            if dep_installed {
+                                println!(
+                                    "Optional Internal Dependency {} ({}){}",
+                                    dep.name().green(),
+                                    "installed".green(),
+                                    desc_suffix
+                                );
+                            } else {
+                                println!(
+                                    "Optional Internal Dependency {} ({}){} (install with `{} {}`)",
+                                    dep.name().yellow(),
+                                    "not installed".yellow(),
+                                    desc_suffix,
+                                    "terminal-magic install".green().bold(),
+                                    dep.name().green()
+                                );
+                            }
                         }
                     }
                     println!();
                     if let Some(external_dependencies) = &config.plugin_info.external_dependencies {
                         for dep in external_dependencies {
-                            println!("External Dependency {}", dep.green());
+                            if !dep.is_detailed() {
+                                println!("External Dependency {}", dep.name().green());
+                                continue;
+                            }
+                            let check_cmd = dep.check_command();
+                            let found = is_command_available(check_cmd);
+                            let cmd_suffix = if check_cmd != dep.name() {
+                                format!(" [command: {}]", check_cmd)
+                            } else {
+                                String::new()
+                            };
+                            let desc_suffix = if dep.description().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" - {}", dep.description())
+                            };
+                            if found {
+                                println!(
+                                    "External Dependency {}{} ({}){}",
+                                    dep.name().green(),
+                                    cmd_suffix,
+                                    "found".green(),
+                                    desc_suffix
+                                );
+                            } else {
+                                println!(
+                                    "External Dependency {}{} ({}){}",
+                                    dep.name().yellow(),
+                                    cmd_suffix,
+                                    "not found".yellow(),
+                                    desc_suffix
+                                );
+                            }
+                        }
+                    }
+                    if let Some(optional_external_deps) =
+                        &config.plugin_info.optional_external_dependencies
+                    {
+                        for dep in optional_external_deps {
+                            let check_cmd = dep.check_command();
+                            let found = is_command_available(check_cmd);
+                            let cmd_suffix = if check_cmd != dep.name() {
+                                format!(" [command: {}]", check_cmd)
+                            } else {
+                                String::new()
+                            };
+                            let desc_suffix = if dep.description().is_empty() {
+                                String::new()
+                            } else {
+                                format!(" - {}", dep.description())
+                            };
+                            if found {
+                                println!(
+                                    "Optional External Dependency {}{} ({}){}",
+                                    dep.name().green(),
+                                    cmd_suffix,
+                                    "found".green(),
+                                    desc_suffix
+                                );
+                            } else {
+                                println!(
+                                    "Optional External Dependency {}{} ({}){}",
+                                    dep.name().yellow(),
+                                    cmd_suffix,
+                                    "not found".yellow(),
+                                    desc_suffix
+                                );
+                            }
                         }
                     }
                     println!("Placeholders: ");

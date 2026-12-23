@@ -6,7 +6,16 @@ use mustache::MapBuilder;
 
 use crate::{models::{GlobalConfig, ModuleState, EntryType, PluginType}, prompts::{boolean_prompt, read, read_array, get_short_names}, modules::print_diff, template::{add_files_as_vars, render}};
 
-use super::{read_config, check_module_state, install::{install, write_file}, get_old_script};
+use super::{
+    check_module_state,
+    dependencies::{
+        add_optional_deps_as_vars, ensure_min_cli_version, format_optional_internal_prompt,
+        report_external_dependencies,
+    },
+    get_old_script,
+    install::{install, write_file},
+    read_config,
+};
 
 // Copyright (c) 2022 Patrick Amrein <amrein@ubique.ch>
 //
@@ -39,6 +48,12 @@ pub fn update(
         }
         return;
     }
+    let new_config =
+        read_config(&path_to_module.join("config.toml")).expect("module config not found");
+    if !ensure_min_cli_version(plugin_name, &new_config.plugin_info, fail_on_error) {
+        return;
+    }
+
     let mustache = mustache::compile_path(path_to_module.join("template.sh"))
         .expect("Could not parse mustache template");
 
@@ -46,14 +61,12 @@ pub fn update(
     let old_toml = toml.clone();
     let old_config = read_config(&home_path.join("config.toml"))
         .expect("Cannot find old config (maybe you did update terminal-magic)");
-    let new_config =
-        read_config(&path_to_module.join("config.toml")).expect("module config not found");
     let mut mustache_map_builder = MapBuilder::new();
     if old_config != new_config {
         println!("{}", "Config changed check the changes".yellow());
 
-        let old_config_str = toml::to_string(&old_config).unwrap();
-        let new_config_str = toml::to_string(&new_config).unwrap();
+        let old_config_str = old_config.to_toml_string().unwrap();
+        let new_config_str = new_config.to_toml_string().unwrap();
         print_diff(&old_config_str, &new_config_str);
         if old_config.placeholders != new_config.placeholders {
             let mut update_map = IndexMap::new();
@@ -77,26 +90,67 @@ pub fn update(
     }
     toml.plugin_info = new_config.plugin_info.clone();
 
-    if let Some(internal_deps) = toml.plugin_info.internal_dependencies.as_mut() {
+    if let Some(internal_deps) = toml.plugin_info.internal_dependencies.as_ref() {
         for dep in internal_deps {
-            match check_module_state(global_config, git_repo, dep) {
-                ModuleState::NotInstalled => install(global_config, git_repo, dep),
+            match check_module_state(global_config, git_repo, dep.name()) {
+                ModuleState::NotInstalled => install(global_config, git_repo, dep.name()),
                 ModuleState::UpToDate => {}
                 ModuleState::NeedsUpdate(reason) => {
                     println!("Update since: {:?}", reason);
-                    update(global_config, git_repo, dep, false, true)
+                    update(global_config, git_repo, dep.name(), false, true)
+                }
+            }
+        }
+    }
+    if let Some(optional_internal_deps) = toml.plugin_info.optional_internal_dependencies.as_ref() {
+        let old_optional_names: Vec<&str> = old_config
+            .plugin_info
+            .optional_internal_dependencies
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|d| d.name())
+            .collect();
+
+        for dep in optional_internal_deps {
+            match check_module_state(global_config, git_repo, dep.name()) {
+                ModuleState::NotInstalled => {
+                    if !old_optional_names.contains(&dep.name()) {
+                        if boolean_prompt(&format_optional_internal_prompt(dep)) {
+                            install(global_config, git_repo, dep.name());
+                        }
+                    } else if !silent {
+                        let desc_suffix = if dep.description().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" - {}", dep.description())
+                        };
+                        println!(
+                            "[{}] optional internal dependency {} not installed{} (run `terminal-magic install {}` to enable)",
+                            plugin_name.yellow(),
+                            dep.name().yellow(),
+                            desc_suffix,
+                            dep.name()
+                        );
+                    }
+                }
+                ModuleState::UpToDate => {}
+                ModuleState::NeedsUpdate(reason) => {
+                    println!(
+                        "Update optional dependency '{}' since: {:?}",
+                        dep.name(),
+                        reason
+                    );
+                    update(global_config, git_repo, dep.name(), false, true);
                 }
             }
         }
     }
     if let Some(external_deps) = toml.plugin_info.external_dependencies.as_ref() {
-        for dep in external_deps {
-            println!(
-                "[{}] needs external dependency {}",
-                plugin_name.yellow(),
-                dep.yellow()
-            );
-        }
+        report_external_dependencies(plugin_name, external_deps, false);
+    }
+    if let Some(optional_external_deps) = toml.plugin_info.optional_external_dependencies.as_ref() {
+        report_external_dependencies(plugin_name, optional_external_deps, true);
     }
 
     if let Some(placeholders) = toml.placeholders.as_mut() {
@@ -152,6 +206,8 @@ pub fn update(
         );
     }
 
+    mustache_map_builder =
+        add_optional_deps_as_vars(&toml.plugin_info, &global_config.home, mustache_map_builder);
     let mustache_map = mustache_map_builder.build();
     let script = render(mustache, mustache_map);
     let old_script = get_old_script(global_config, plugin_name);

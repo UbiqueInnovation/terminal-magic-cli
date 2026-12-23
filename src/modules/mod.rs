@@ -10,6 +10,7 @@ use crate::models::{GlobalConfig, ModuleState, PluginInfo, UpdateReason};
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
+pub mod dependencies;
 pub mod install;
 pub mod update;
 
@@ -96,18 +97,26 @@ pub fn update_source_file(global_config: &GlobalConfig) -> std::io::Result<()> {
     if env_path.exists() {
         std::fs::remove_file(&env_path).expect("Cannot delete file");
     }
-    let mut mapped_values: String = modules
-        .into_iter()
-        .map(|val| format!("source {}", base.join(val).to_string_lossy()))
-        .collect::<Vec<String>>()
-        .join("\n");
+    let mut mapped_values = format!(
+        "export TERMINAL_MAGIC_HOME=\"{}\"\n\
+tm_has_module() {{\n\
+    [ -f \"${{TERMINAL_MAGIC_HOME}}/$1/script.sh\" ]\n\
+}}\n\
+tm_has_command() {{\n\
+    command -v \"$1\" >/dev/null 2>&1\n\
+}}\n",
+        base.to_string_lossy()
+    );
+    for val in modules {
+        writeln!(mapped_values, "source {}", base.join(val).to_string_lossy())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    }
     write!(
         mapped_values,
         "\nexport FPATH=\"{}:$FPATH\"\n",
         &base.join("completion").to_string_lossy()
     )
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    // mapped_values.push_str(&format!());
     std::fs::write(env_path, mapped_values)?;
     Ok(())
 }
@@ -144,6 +153,52 @@ pub fn remove(global_config: &GlobalConfig, plugin_name: &str) {
     if file_path.exists() {
         std::fs::remove_file(file_path).expect("Could not remove autocompletion file");
     }
+    notify_dependents_of_optional_change(global_config, plugin_name);
+}
+
+pub fn notify_dependents_of_optional_change(global_config: &GlobalConfig, changed_module: &str) {
+    let installed = match get_list_of_installed_modules(
+        &global_config.home,
+        &global_config.home.to_string_lossy(),
+    ) {
+        Ok(modules) => modules,
+        Err(_) => return,
+    };
+
+    for script_rel in installed {
+        let module_name = script_rel
+            .trim_start_matches('/')
+            .trim_end_matches("/script.sh");
+        if module_name == changed_module {
+            continue;
+        }
+        let config_path = global_config.home.join(module_name).join("config.toml");
+        let config = match read_config(&config_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        let references_changed = config
+            .plugin_info
+            .optional_internal_dependencies
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .any(|dep| dep.name() == changed_module);
+        if references_changed {
+            println!(
+                "{} {} {} {} {}",
+                "Note: installed module".yellow(),
+                module_name.green(),
+                "lists".yellow(),
+                changed_module.green(),
+                format!(
+                    "as an optional dependency. Run `terminal-magic update {}` if its template uses optional dependency flags.",
+                    module_name
+                )
+                .yellow()
+            );
+        }
+    }
 }
 
 pub fn check_module_state(
@@ -152,7 +207,7 @@ pub fn check_module_state(
     plugin_name: &str,
 ) -> ModuleState {
     let home_path = global_config.home.join(plugin_name);
-    if !home_path.exists() {
+    if !home_path.join("script.sh").is_file() || !home_path.join("config.toml").is_file() {
         return ModuleState::NotInstalled;
     }
     let config = read_config(&(home_path.join("config.toml"))).expect("No config for module found");

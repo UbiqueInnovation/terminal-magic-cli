@@ -4,7 +4,20 @@ use colored::Colorize;
 use indexmap::IndexMap;
 use mustache::MapBuilder;
 
-use crate::{modules::{update::update, read_config}, models::{GlobalConfig, PluginType, FileSystemEntry, PluginInfo}, prompts::read, template::{add_files_as_vars, render}};
+use crate::{
+    models::{FileSystemEntry, GlobalConfig, ModuleState, PluginInfo, PluginType},
+    modules::{
+        check_module_state,
+        dependencies::{
+            add_optional_deps_as_vars, ensure_min_cli_version, format_optional_internal_prompt,
+            report_external_dependencies,
+        },
+        notify_dependents_of_optional_change, read_config,
+        update::update,
+    },
+    prompts::{boolean_prompt, read},
+    template::{add_files_as_vars, render},
+};
 
 // Copyright (c) 2022 Patrick Amrein <amrein@ubique.ch>
 // 
@@ -26,23 +39,49 @@ pub fn install(global_config: &GlobalConfig, git_repo: &str, plugin_name: &str) 
         );
         std::process::exit(1);
     }
+    let mut toml = read_config(&path_to_module.join("config.toml")).expect("Cannot find TOML");
+    if !ensure_min_cli_version(plugin_name, &toml.plugin_info, true) {
+        return;
+    }
     let mustache = mustache::compile_path(path_to_module.join("template.sh"))
         .expect("Could not parse mustache template");
-
-    let mut toml = read_config(&path_to_module.join("config.toml")).expect("Cannot find TOML");
-    if let Some(internal_deps) = toml.plugin_info.internal_dependencies.as_mut() {
+    if let Some(internal_deps) = toml.plugin_info.internal_dependencies.as_ref() {
         for dep in internal_deps {
-            install(global_config, git_repo, dep);
+            install(global_config, git_repo, dep.name());
+        }
+    }
+    if let Some(optional_internal_deps) = toml.plugin_info.optional_internal_dependencies.as_ref() {
+        for dep in optional_internal_deps {
+            match check_module_state(global_config, git_repo, dep.name()) {
+                ModuleState::UpToDate => {
+                    println!(
+                        "[{}] optional internal dependency {} already installed",
+                        plugin_name.yellow(),
+                        dep.name().green()
+                    );
+                }
+                ModuleState::NeedsUpdate(reason) => {
+                    println!(
+                        "[{}] optional internal dependency {} already installed, updating ({:?})",
+                        plugin_name.yellow(),
+                        dep.name().green(),
+                        reason
+                    );
+                    update(global_config, git_repo, dep.name(), false, true);
+                }
+                ModuleState::NotInstalled => {
+                    if boolean_prompt(&format_optional_internal_prompt(dep)) {
+                        install(global_config, git_repo, dep.name());
+                    }
+                }
+            }
         }
     }
     if let Some(external_deps) = toml.plugin_info.external_dependencies.as_ref() {
-        for dep in external_deps {
-            println!(
-                "[{}] needs external dependency {}",
-                plugin_name.yellow(),
-                dep.yellow()
-            );
-        }
+        report_external_dependencies(plugin_name, external_deps, false);
+    }
+    if let Some(optional_external_deps) = toml.plugin_info.optional_external_dependencies.as_ref() {
+        report_external_dependencies(plugin_name, optional_external_deps, true);
     }
     let mut mustache_map_builder = MapBuilder::new();
     if let Some(placeholders) = toml.placeholders.as_mut() {
@@ -102,9 +141,12 @@ pub fn install(global_config: &GlobalConfig, git_repo: &str, plugin_name: &str) 
         }
     }
 
+    mustache_map_builder =
+        add_optional_deps_as_vars(&toml.plugin_info, &global_config.home, mustache_map_builder);
     let mustache_map = mustache_map_builder.build();
     let script = render(mustache, mustache_map);
     write_file(global_config, toml, script, plugin_name, &path_to_module);
+    notify_dependents_of_optional_change(global_config, plugin_name);
 }
 
 
@@ -194,7 +236,7 @@ pub fn write_file(global_config: &GlobalConfig, toml: PluginInfo, script: String
         }
         if std::fs::write(
             home_path.join("data.toml"),
-            toml::to_vec(&toml).expect("could not serialize data"),
+            toml.to_toml_string().expect("could not serialize data"),
         )
         .is_ok()
         {
