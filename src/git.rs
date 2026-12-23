@@ -18,7 +18,7 @@ pub fn get_callbacks(
     global_config: &mut GlobalConfig,
     ssh_key: Option<PathBuf>,
     key_needs_pw: bool,
-) -> RemoteCallbacks {
+) -> RemoteCallbacks<'_> {
     update_git_repo_path(global_config).expect("Could not create git repo directory");
     let mut callbacks = RemoteCallbacks::new();
     callbacks.credentials(move |_url, username_from_url, allowed_types| {
@@ -183,7 +183,7 @@ pub fn fast_forward(repo: &Repository, branch: &str) -> Result<(), Error> {
         Err(Error::from_str("Fast-forward only!"))
     }
 }
-pub fn find_last_commit(repo: &Repository) -> Result<Commit, git2::Error> {
+pub fn find_last_commit(repo: &Repository) -> Result<Commit<'_>, git2::Error> {
     let obj = repo.head()?.resolve()?.peel(ObjectType::Commit)?;
     match obj.into_commit() {
         Ok(c) => Ok(c),
